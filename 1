@@ -1,0 +1,503 @@
+import asyncio
+import json
+import hashlib
+import hmac
+from cryptography.hazmat.primitives.asymmetric import rsa, padding
+from cryptography.hazmat.primitives import serialization, hashes
+from cryptography.hazmat.backends import default_backend
+from hfc.fabric import Client as fabric_client
+from hfc.fabric.user import create_user
+import pandas as pd
+import numpy as np
+from sklearn.linear_model import LinearRegression
+import matplotlib.pyplot as plt
+from datetime import datetime
+import base64
+
+# تنظیمات شبکه Fabric
+network_config = {
+    "organizations": {
+        "Org1": {
+            "mspid": "Org1MSP",
+            "peers": ["peer0.org1.example.com"],
+            "ca": {
+                "url": "https://localhost:7054",
+                "name": "ca-org1"
+            }
+        }
+    },
+    "orderers": {
+        "orderer.example.com": {
+            "url": "grpc://localhost:7050"
+        }
+    },
+    "peers": {
+        "peer0.org1.example.com": {
+            "url": "grpc://localhost:7051",
+            "event_url": "grpc://localhost:7053"
+        }
+    },
+    "channels": {
+        "mychannel": {
+            "orderers": ["orderer.example.com"],
+            "peers": {
+                "peer0.org1.example.com": {}
+            }
+        }
+    },
+    "chaincodes": {
+        "medical": {
+            "version": "1.0",
+            "lang": "node",
+            "channel": "mychannel"
+        },
+        "reward_cc": {
+            "version": "1.0",
+            "lang": "java",
+            "channel": "mychannel"
+        }
+    }
+}
+
+# --- رمزنگاری کلید عمومی/خصوصی ---
+def generate_key_pair():
+    """تولید جفت کلید RSA"""
+    private_key = rsa.generate_private_key(
+        public_exponent=65537,
+        key_size=2048,
+        backend=default_backend()
+    )
+    public_key = private_key.public_key()
+    return private_key, public_key
+
+def encrypt_data(data, public_key):
+    """رمزنگاری داده‌ها با کلید عمومی"""
+    data_bytes = json.dumps(data, sort_keys=True).encode('utf-8')
+    encrypted = public_key.encrypt(
+        data_bytes,
+        padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()),
+            algorithm=hashes.SHA256(),
+            label=None
+        )
+    )
+    return base64.b64encode(encrypted).decode('utf-8')
+
+def decrypt_data(encrypted_data, private_key):
+    """رمزگشایی داده‌ها با کلید خصوصی"""
+    try:
+        encrypted_bytes = base64.b64decode(encrypted_data)
+        decrypted = private_key.decrypt(
+            encrypted_bytes,
+            padding.OAEP(
+                mgf=padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(),
+                label=None
+            )
+        )
+        return json.loads(decrypted.decode('utf-8'))
+    except Exception as e:
+        return {"error": f"خطا در رمزگشایی: {str(e)}"}
+
+# --- امضای دیجیتال ---
+def sign_data(data, private_key):
+    """ایجاد امضای دیجیتال برای داده‌ها"""
+    data_bytes = json.dumps(data, sort_keys=True).encode('utf-8')
+    signature = private_key.sign(
+        data_bytes,
+        padding.PSS(
+            mgf=padding.MGF1(hashes.SHA256()),
+            salt_length=padding.PSS.MAX_LENGTH
+        ),
+        hashes.SHA256()
+    )
+    return base64.b64encode(signature).decode('utf-8')
+
+def verify_signature(data, signature, public_key):
+    """تأیید امضای دیجیتال"""
+    data_bytes = json.dumps(data, sort_keys=True).encode('utf-8')
+    signature_bytes = base64.b64decode(signature)
+    try:
+        public_key.verify(
+            signature_bytes,
+            data_bytes,
+            padding.PSS(
+                mgf=padding.MGF1(hashes.SHA256()),
+                salt_length=padding.PSS.MAX_LENGTH
+            ),
+            hashes.SHA256()
+        )
+        return True
+    except Exception:
+        return False
+
+# --- HMAC ---
+def generate_hmac(data, key):
+    """تولید HMAC برای داده‌ها"""
+    if isinstance(data, dict):
+        data = json.dumps(data, sort_keys=True).encode('utf-8')
+    else:
+        data = data.encode('utf-8') if isinstance(data, str) else data
+    return hmac.new(key.encode('utf-8'), data, hashlib.sha256).hexdigest()
+
+def verify_hmac(data, hmac_value, key):
+    """تأیید HMAC"""
+    expected_hmac = generate_hmac(data, key)
+    return hmac.compare_digest(hmac_value.encode('utf-8'), expected_hmac.encode('utf-8'))
+
+# --- تولید هش ---
+def generate_hash(data):
+    """تولید هش SHA-256"""
+    if isinstance(data, dict):
+        data = json.dumps(data, sort_keys=True).encode('utf-8')
+    else:
+        data = data.encode('utf-8') if isinstance(data, str) else data
+    return hashlib.sha256(data).hexdigest()
+
+# --- کنترل دسترسی ---
+class AccessControl:
+    def __init__(self):
+        self.users = {
+            "admin": {"role": "admin", "public_key": None, "private_key": None},
+            "doctor": {"role": "doctor", "public_key": None, "private_key": None},
+            "driver": {"role": "driver", "public_key": None, "private_key": None}
+        }
+        for user in self.users:
+            private_key, public_key = generate_key_pair()
+            self.users[user]["public_key"] = public_key
+            self.users[user]["private_key"] = private_key
+
+    def check_access(self, user_id, action):
+        """بررسی دسترسی کاربر"""
+        if user_id not in self.users:
+            return False
+        role = self.users[user_id]["role"]
+        return (action == "register" and role in ["admin", "driver"]) or \
+               (action == "query" and role in ["admin", "doctor"])
+
+    def get_user_keys(self, user_id):
+        """دریافت کلیدهای کاربر"""
+        if user_id in self.users:
+            return self.users[user_id]["public_key"], self.users[user_id]["private_key"]
+        return None, None
+
+# --- ثبت داده پزشکی ---
+async def register_medical_data(user_id, patient_id, data, access_control):
+    """ثبت داده پزشکی رمزنگاری‌شده در بلاکچین"""
+    if not access_control.check_access(user_id, "register"):
+        print(f" کاربر {user_id} اجازه ثبت داده ندارد.")
+        return {"status": "error", "message": "دسترسی غیرمجاز"}
+
+    public_key, private_key = access_control.get_user_keys(user_id)
+    if not public_key or not private_key:
+        return {"status": "error", "message": "کلیدهای کاربر یافت نشد"}
+
+    # رمزنگاری داده‌ها
+    encrypted_data = encrypt_data(data, public_key)
+    # امضای دیجیتال
+    signature = sign_data(data, private_key)
+    # HMAC
+    hmac_key = "secret_key_123"  # باید ایمن ذخیره شود
+    hmac_value = generate_hmac(encrypted_data, hmac_key)
+    # هش داده‌ها
+    data_hash = generate_hash(encrypted_data)
+
+    medical_data = {
+        "patientId": patient_id,
+        "encryptedData": encrypted_data,
+        "signature": signature,
+        "hmac": hmac_value,
+        "hash": data_hash
+    }
+
+    try:
+        client = fabric_client(network_config=network_config)
+        user = create_user(
+            name="admin",
+            org="Org1",
+            state_store="/tmp/user1.state",
+            msp_id="Org1MSP"
+        )
+        
+        await client.init()
+        
+        response = await client.chaincode_invoke(
+            requestor=user,
+            channel_name="mychannel",
+            peers=["peer0.org1.example.com"],
+            cc_name="medical",
+            fcn="createMedicalRecord",
+            args=[patient_id, json.dumps(medical_data), data_hash],
+            cc_pattern=None
+        )
+        
+        return {"status": "success", "tx_id": response.tx_id, "medical_data": medical_data}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+# --- کوئری داده پزشکی ---
+async def query_medical_data(patient_id, user_id, access_control):
+    """کوئری داده از بلاکچین با رمزگشایی و تأیید"""
+    if not access_control.check_access(user_id, "query"):
+        print(f" کاربر {user_id} اجازه کوئری داده ندارد.")
+        return {"status": "error", "message": "دسترسی غیرمجاز"}
+
+    public_key, private_key = access_control.get_user_keys(user_id)
+    if not public_key or not private_key:
+        return {"status": "error", "message": "کلیدهای کاربر یافت نشد"}
+
+    try:
+        client = fabric_client(network_config=network_config)
+        user = create_user(
+            name="admin",
+            org="Org1",
+            state_store="/tmp/user1.state",
+            msp_id="Org1MSP"
+        )
+        
+        await client.init()
+        
+        response = await client.chaincode_query(
+            requestor=user,
+            channel_name="mychannel",
+            peers=["peer0.org1.example.com"],
+            cc_name="medical",
+            fcn="queryMedicalRecord",
+            args=[patient_id]
+        )
+        
+        data = json.loads(response)
+        
+        # رمزگشایی داده‌ها
+        decrypted_data = decrypt_data(data["encryptedData"], private_key)
+        if "error" in decrypted_data:
+            return {"status": "error", "message": decrypted_data["error"]}
+        
+        # تأیید امضای دیجیتال
+        if not verify_signature(decrypted_data, data["signature"], public_key):
+            return {"status": "error", "message": "امضای دیجیتال نامعتبر"}
+        
+        # تأیید HMAC
+        hmac_key = "secret_key_123"
+        if not verify_hmac(data["encryptedData"], data["hmac"], hmac_key):
+            return {"status": "error", "message": "HMAC نامعتبر"}
+        
+        # تأیید هش
+        if generate_hash(data["encryptedData"]) != data["hash"]:
+            return {"status": "error", "message": "هش داده‌ها نامعتبر"}
+        
+        return {"status": "success", "data": decrypted_data}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+# --- پیش‌بینی اقتصادی ---
+def economic_prediction():
+    """پیش‌بینی رشد مصرف شخصی بر اساس رشد GDP"""
+    data = {
+        'quarter': ['Q4_2024', 'Q1_2025', 'Q2_2025', 'Q3_2025', 'Q4_2025'],
+        'gdp_growth_annual': [2.4, -0.5, 2.6, 1.8, 1.9],
+        'pce_growth_annual': [4.0, -0.1, 1.2, 1.5, 1.6]
+    }
+    df = pd.DataFrame(data)
+    
+    X = df['gdp_growth_annual'].values.reshape(-1, 1)
+    y = df['pce_growth_annual'].values
+    
+    model = LinearRegression()
+    model.fit(X, y)
+    
+    print(f"ضریب شیب (Slope): {model.coef_[0]:.2f}")
+    print(f"عرض از مبدا (Intercept): {model.intercept_:.2f}")
+    print(f"ضریب تعیین (R²): {model.score(X, y):.2f}")
+    
+    future_gdp = np.array([[1.5], [1.7], [2.0]])
+    predicted_pce = model.predict(future_gdp)
+    
+    plt.scatter(X, y, color='blue', label='داده‌های واقعی')
+    plt.plot(future_gdp, predicted_pce, color='red', label='پیش‌بینی')
+    plt.xlabel('رشد GDP سالانه (%)')
+    plt.ylabel('رشد مصرف شخصی سالانه (%)')
+    plt.title('رابطه رشد GDP و مصرف شخصی - 2025/2026')
+    plt.legend()
+    plt.grid(True)
+    plt.savefig('economic_prediction.png')
+    plt.show()
+    
+    return [(f"Q{i+1}_2026", future_gdp[i][0], predicted_pce[i]) for i in range(len(future_gdp))]
+
+# --- محاسبه امتیاز ---
+def calculate_score(original_distance, optimized_distance, delivery_time, target_time, data_collection):
+    """محاسبه امتیاز بر اساس کاهش مسافت، زمان تحویل و جمع‌آوری داده"""
+    distance_score = max(0, (original_distance - optimized_distance) / original_distance * 100)
+    time_score = max(0, (target_time - delivery_time) / target_time * 100) if delivery_time < target_time else 0
+    data_score = sum(1 for value in data_collection.values() if value) * 20
+    total_score = (distance_score + time_score + data_score) / 3
+    return total_score
+
+# --- تخصیص توکن ---
+async def award_tokens(user_id, score, data_collection, pce_growth, medical_data, access_control):
+    """ثبت توکن‌ها در بلاکچین با تنظیم ضریب بر اساس PCE"""
+    if not access_control.check_access(user_id, "register"):
+        print(f" کاربر {user_id} اجازه ثبت توکن ندارد.")
+        return None
+    
+    tokens = int(score * 10 * (1 + pce_growth / 100))
+    if tokens <= 0:
+        print(f" کاربر {user_id}: امتیاز کافی برای دریافت توکن نیست.")
+        return None
+
+    timestamp = datetime.utcnow().isoformat()
+    input_data = {
+        "userId": user_id,
+        "originalDistance": 150.0,
+        "optimizedDistance": 120.0,
+        "deliveryTime": 2.5,
+        "targetTime": 3.0,
+        "dataCollection": data_collection,
+        "pceGrowth": pce_growth,
+        "medicalData": medical_data,
+        "hash": generate_hash(f"{user_id}{tokens}{timestamp}{json.dumps(medical_data)}")
+    }
+    
+    try:
+        client = fabric_client(network_config=network_config)
+        user = create_user(
+            name="admin",
+            org="Org1",
+            state_store="/tmp/user1.state",
+            msp_id="Org1MSP"
+        )
+        
+        await client.init()
+        
+        response = await client.chaincode_invoke(
+            requestor=user,
+            channel_name="mychannel",
+            peers=["peer0.org1.example.com"],
+            cc_name="reward_cc",
+            fcn="awardTokens",
+            args=[json.dumps(input_data)],
+            cc_pattern=None
+        )
+        
+        print(f" توکن‌ها برای کاربر {user_id} با TxID: {response.tx_id} ثبت شد. تعداد توکن‌ها: {tokens}")
+        return response.tx_id
+    except Exception as e:
+        print(f" خطا در ثبت توکن برای کاربر {user_id}: {e}")
+        return None
+
+# --- نمایش نمودارها ---
+def visualize_data(df):
+    """نمایش نمودارهای داده‌های دیابت"""
+    plt.figure(figsize=(15, 10))
+    
+    plt.subplot(2, 2, 1)
+    df['Glucose'].plot(kind='hist', bins=20, color='skyblue', edgecolor='black')
+    plt.title('توزیع سطح گلوکز')
+    plt.xlabel('سطح گلوکز')
+    plt.ylabel('تعداد بیماران')
+    
+    plt.subplot(2, 2, 2)
+    df.boxplot(column='BMI', by='Outcome', grid=False)
+    plt.title('توزیع BMI بر اساس نتیجه دیابت')
+    plt.suptitle('')
+    plt.xlabel('نتیجه دیابت (0=منفی, 1=مثبت)')
+    plt.ylabel('BMI')
+    
+    plt.subplot(2, 2, 3)
+    df.groupby('Outcome')['Age'].mean().plot(kind='bar', color=['lightgreen', 'salmon'])
+    plt.title('میانگین سن بر اساس نتیجه دیابت')
+    plt.xlabel('نتیجه دیابت (0=منفی, 1=مثبت)')
+    plt.ylabel('میانگین سن')
+    
+    plt.subplot(2, 2, 4)
+    df['BloodPressure'].plot(kind='kde', color='purple')
+    plt.title('توزیع فشار خون')
+    plt.xlabel('فشار خون')
+    
+    plt.tight_layout()
+    plt.savefig('diabetes_analysis.png')
+    plt.show()
+
+# --- پردازش فایل CSV ---
+async def process_diabetes_data(csv_file):
+    """پردازش فایل CSV و ثبت داده‌ها"""
+    try:
+        df = pd.read_csv(csv_file)
+        results = []
+        access_control = AccessControl()
+        sample_df = df.head(10)
+        
+        for index, row in sample_df.iterrows():
+            record_data = row.to_dict()
+            patient_id = f"patient_diabetes_{index+1}"
+            user_id = "driver"
+            
+            tx_response = await register_medical_data(user_id, patient_id, record_data, access_control)
+            query_result = await query_medical_data(patient_id, user_id, access_control)
+            
+            result = {
+                "patient_id": patient_id,
+                "tx_id": tx_response.get('tx_id', 'unknown'),
+                "query_result": query_result,
+                "status": tx_response.get('status', 'error'),
+                "medical_data": tx_response.get('medical_data', {})
+            }
+            
+            print(f"\nثبت برای بیمار {patient_id}:")
+            print(f"TXID: {result['tx_id']}")
+            print("نتیجه کوئری:", json.dumps(query_result, indent=2))
+            print("="*50)
+            
+            results.append(result)
+        
+        with open('transaction_results_diabetes.json', 'w') as f:
+            json.dump(results, f, indent=2)
+        
+        visualize_data(df)
+        return results
+    except Exception as e:
+        print(f"خطا در پردازش فایل {csv_file}: {str(e)}")
+        return []
+
+# --- اجرای اصلی ---
+async def main():
+    csv_file = r"D:\سارا\ترم 3 دانشگاه قم\فصل سوم و چهارم پایان نامه 1\diabetes.csv"
+    
+    print("شروع فرآیند ثبت داده‌های دیابت...")
+    diabetes_results = await process_diabetes_data(csv_file)
+    
+    print("\nخلاصه نتایج دیابت:")
+    print(f"تعداد کل رکوردها: {len(diabetes_results)}")
+    print(f"موفق: {len([r for r in diabetes_results if r['status'] == 'success'])}")
+    print(f"ناموفق: {len([r for r in diabetes_results if r['status'] == 'error'])}")
+    
+    if len(diabetes_results) > 0:
+        print("\nکوئری نمونه توسط پزشک:")
+        query_result = await query_medical_data("patient_diabetes_1", "doctor", AccessControl())
+        print(json.dumps(query_result, indent=2))
+    
+    print("\nاجرای پیش‌بینی اقتصادی...")
+    economic_results = economic_prediction()
+    for quarter, gdp, pce in economic_results:
+        print(f"پیش‌بینی رشد مصرف برای {quarter} با GDP {gdp}%: {pce:.2f}%")
+    
+    print("\nمحاسبه امتیاز و ثبت توکن...")
+    user_id = "driver"
+    original_distance = 150.0
+    optimized_distance = 120.0
+    delivery_time = 2.5
+    target_time = 3.0
+    data_collection = {"heart_rate": True, "glucose": True}
+    pce_growth = economic_results[0][2]
+    
+    score = calculate_score(original_distance, optimized_distance, delivery_time, target_time, data_collection)
+    print(f"امتیاز کاربر {user_id}: {score:.2f}")
+    
+    medical_data = diabetes_results[0].get("medical_data", {}) if diabetes_results else {}
+    
+    tx_id = await award_tokens(user_id, score, data_collection, pce_growth, medical_data, AccessControl())
+    print(f"TxID ثبت توکن: {tx_id}")
+
+if __name__ == "__main__":
+    asyncio.run(main())
